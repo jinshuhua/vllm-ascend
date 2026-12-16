@@ -5233,6 +5233,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Single tensor path for: mamba, hybrid attn-mamba, or cache_only_layers
                 if (
                     "linear_attn" in layer_name
+                    or use_mamba
                     or self.hybrid_with_attn_and_mamba
                     or layer_name in strided_attention_cache_layers
                     or "cache_only_layers" in layer_name
