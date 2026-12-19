@@ -8,6 +8,12 @@
 #   torch : PyTorch fallback kernels only
 #   off   : do not patch vLLM at all
 # Legacy per-op switches VLLM_ASCEND_MAMBA_SSU / _SCAN are still honoured.
+#
+# Opt-in Ascend fast path: VLLM_ASCEND_MAMBA_FAST=1 (default 0)
+#   Enables the InfiniOps fused prefill scan and the contiguous-SD conv update.
+#   When set and neither VLLM_ASCEND_MAMBA nor VLLM_ASCEND_MAMBA_SCAN is
+#   explicit, the torch scan is selected because the fused kernel lives there.
+#   Default behavior for existing models/backends is unchanged.
 
 import os
 
@@ -20,6 +26,7 @@ from vllm_ascend.ops.mamba.selective_scan import (
 _MODE = (os.environ.get("VLLM_ASCEND_MAMBA", "").strip().lower() or None)
 if _MODE not in ("triton", "torch", "off"):
     _MODE = None
+_FAST = os.environ.get("VLLM_ASCEND_MAMBA_FAST", "0") == "1"
 
 
 def _select_state_update():
@@ -73,9 +80,15 @@ def _scan_dispatch(*args, **kwargs):
 
 def _select_scan():
     mode = _MODE
+    scan_env = os.getenv("VLLM_ASCEND_MAMBA_SCAN")
     if mode == "torch" or (
-        mode is None and os.getenv("VLLM_ASCEND_MAMBA_SCAN", "triton") == "torch"
+        mode is None and (scan_env or "triton") == "torch"
     ):
+        return selective_scan_fwd
+    # Opt-in fast path: the fused InfiniOps scan is reached through the torch
+    # scan implementation, so select it unless the user explicitly chose a
+    # legacy scan backend.
+    if _FAST and mode is None and scan_env is None:
         return selective_scan_fwd
     return _scan_dispatch
 
@@ -85,6 +98,9 @@ def apply_patch():
         print("[MAMBA] VLLM_ASCEND_MAMBA=off; skipping vllm-ascend mamba adapters",
               flush=True)
         return
+    if _FAST:
+        print("[MAMBA] fast path enabled (InfiniOps prefill scan + partial conv fast path)",
+              flush=True)
     import vllm._custom_ops as _custom_ops
     from vllm.model_executor.layers.mamba import mamba_mixer
     from vllm.model_executor.layers.mamba.ops import ssu_dispatch
