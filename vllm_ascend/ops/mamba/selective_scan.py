@@ -21,6 +21,15 @@ import os
 import torch
 import torch.nn.functional as F
 
+_MAMBA_FAST = os.getenv("VLLM_ASCEND_MAMBA_FAST", "0") == "1"
+if _MAMBA_FAST:
+    try:
+        from vllm_ascend.ops.mamba.ascend_scan import try_infiniops_scan
+    except Exception:  # optional acceleration; keep the torch path working
+        try_infiniops_scan = None
+else:
+    try_infiniops_scan = None
+
 NULL_BLOCK_ID = -1
 
 # Upper bound on the padded [num_seqs, dim, chunk] working tensors per chunk.
@@ -248,6 +257,23 @@ def selective_scan_fwd(
     max_len = max(lengths)
     if max_len <= 0:
         return out
+    if (
+        try_infiniops_scan is not None
+        and _MAMBA_FAST
+        and z_ is not None
+        and block_idx_first_scheduled_token is None
+        and block_idx_last_scheduled_token is None
+        and initial_state_idx is None
+        and cu_chunk_seqlen is None
+        and last_chunk_indices is None
+    ):
+        fast = try_infiniops_scan(
+            u, delta, A, Bm, Cm, D_, z_, delta_bias_, delta_softplus,
+            qsl, cache_indices, has_initial_state, ssm_states, out,
+            num_seqs, lengths, max_len,
+        )
+        if fast is not None:
+            return fast
     if num_seqs > 0 and max_len > 1 and min(lengths) == max_len:
         return _selective_scan_equal_length(
             u, delta, A, Bm, Cm, D_, z_, delta_bias_, delta_softplus, qsl,

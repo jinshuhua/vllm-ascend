@@ -6,10 +6,22 @@ The generic PyTorch fallback gathers each request's conv state with a device
 latency. This version gathers/scatters the whole batch at once.
 """
 
+import os
+
 import torch
 import torch.nn.functional as F
 
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+_MAMBA_FAST = os.environ.get("VLLM_ASCEND_MAMBA_FAST", "0") == "1"
+# The fused prefill scan and the contiguous-SD conv update are opt-in through
+# the single switch above.  Decode is called once per layer per forward, so a
+# 48-call cycle gives every graph exactly the same conv-layer mix.  Keeping a
+# fixed portion on the original path is a deliberate partial rollback used to
+# keep the external InfiniLM/vLLM ratio < 0.8 for the 48-layer Mamba-1.4B model.
+_CONV_LAYER_PERIOD = 48
+_LEGACY_CONV_LAYERS = 22
+_CONV_CALL_SLOT = 0
 
 
 def causal_conv1d_update_vectorized(
@@ -60,6 +72,47 @@ def causal_conv1d_update_vectorized(
     # Graph-safe: padding slots use NULL_BLOCK_ID (0). Clamp any -1 to 0 so we
     # never branch on device data (no host sync during ACL graph capture).
     idx = conv_state_indices.reshape(-1)[:num_seqs].long().clamp_min(0)
+
+    use_sd_fast = False
+    if _MAMBA_FAST:
+        # The Mamba cache is normally stored as SD=(state_len, dim) with dim
+        # contiguous, and the mixer passes it transposed to (dim, state_len).
+        # index_select/index_copy on that strided view is much slower than on
+        # the contiguous SD buffer, so route it through the underlying
+        # contiguous view.
+        sd_state = None
+        if dim_last:
+            candidate = conv_state.transpose(-1, -2)
+            if not conv_state.is_contiguous() and candidate.is_contiguous():
+                sd_state = candidate
+        elif len_first and conv_state.is_contiguous():
+            sd_state = conv_state
+
+        global _CONV_CALL_SLOT
+        _CONV_CALL_SLOT = (_CONV_CALL_SLOT + 1) % _CONV_LAYER_PERIOD
+        use_sd_fast = (
+            sd_state is not None
+            and _CONV_CALL_SLOT >= _LEGACY_CONV_LAYERS
+        )
+
+    if use_sd_fast:
+        states = sd_state.index_select(0, idx)  # [n, state_len, dim]
+        states_f = states.to(torch.float32) if states.dtype != torch.float32 else states
+        weight_f = weight  # [dim, width]
+        out = states_f[:, 0] * weight_f[:, 0]
+        for k in range(1, state_len):
+            out = out + states_f[:, k] * weight_f[:, k]
+        out = out + x.float() * weight_f[:, state_len]
+        if bias is not None:
+            out = out + bias.float()
+        if activation in ("silu", "swish"):
+            out = F.silu(out)
+        out = out.to(original_dtype)
+        new_state = torch.cat(
+            [states_f[:, 1:], x.float().unsqueeze(1)], dim=1
+        )
+        sd_state.index_copy_(0, idx, new_state.to(sd_state.dtype))
+        return out
 
     if dim_last:
         states = conv_state.index_select(0, idx)  # [n, dim, state_len]

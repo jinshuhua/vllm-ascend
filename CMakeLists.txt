@@ -78,6 +78,13 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 endif()
 
+set(VLLM_ASCEND_ENABLE_MAMBA_SCAN OFF)
+if(NOT SOC_VERSION MATCHES "ascend310p.*|ascend950")
+    set(VLLM_ASCEND_ENABLE_MAMBA_SCAN ON)
+    list(APPEND VLLM_ASCEND_SRC
+         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/mamba_scan_ext/mamba_scan_ext.cpp)
+endif()
+
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
@@ -202,6 +209,12 @@ else()
     vllm_ascend_kernels
     ${VLLM_ASCEND_C_COMMON_LIBS}
   )
+endif()
+
+if(VLLM_ASCEND_ENABLE_MAMBA_SCAN)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MAMBA_SCAN)
+  target_include_directories(vllm_ascend_C PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/include/vllm_ascend_kernels")
 endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
