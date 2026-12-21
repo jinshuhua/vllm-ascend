@@ -32,6 +32,14 @@ void mamba_scan_prefill(
     const at::Tensor& gate,
     at::Tensor& state);
 
+at::Tensor causal_conv1d_fused(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    at::Tensor& state,
+    const at::Tensor& state_indices,
+    int64_t pad_slot_id);
+
 }  // namespace vllm_ascend
 
 #endif  // VLLM_ASCEND_MAMBA_SCAN_EXT_H

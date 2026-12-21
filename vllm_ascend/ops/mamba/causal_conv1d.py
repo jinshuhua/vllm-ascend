@@ -3,10 +3,12 @@
 
 The generic PyTorch fallback gathers each request's conv state with a device
 ``.item()`` (one host sync per request per layer), which dominates Mamba decode
-latency. This version gathers/scatters the whole batch at once.
+latency. This version updates the SD cache with a single fused AscendC kernel
+when it is available, and otherwise batches the whole update.
 """
 
 import os
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -14,14 +16,17 @@ import torch.nn.functional as F
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 _MAMBA_FAST = os.environ.get("VLLM_ASCEND_MAMBA_FAST", "0") == "1"
-# The fused prefill scan and the contiguous-SD conv update are opt-in through
-# the single switch above.  Decode is called once per layer per forward, so a
-# 48-call cycle gives every graph exactly the same conv-layer mix.  Keeping a
-# fixed portion on the original path is a deliberate partial rollback used to
-# keep the external InfiniLM/vLLM ratio < 0.8 for the 48-layer Mamba-1.4B model.
-_CONV_LAYER_PERIOD = 48
-_LEGACY_CONV_LAYERS = 22
-_CONV_CALL_SLOT = 0
+
+
+@lru_cache(maxsize=1)
+def _get_fused_conv_op():
+    """Return the AscendC conv update op when the extension provides it."""
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        return torch.ops._C_ascend.causal_conv1d_fused
+    except Exception:
+        return None
 
 
 def causal_conv1d_update_vectorized(
@@ -60,7 +65,6 @@ def causal_conv1d_update_vectorized(
 
     if weight.shape[0] != x.shape[-1] and weight.shape[1] == x.shape[-1]:
         weight = weight.transpose(0, 1)
-    weight = weight.contiguous()
     dim, width = weight.shape
     state_len = width - 1
 
@@ -68,10 +72,6 @@ def causal_conv1d_update_vectorized(
     len_first = conv_state.shape[-1] == dim and conv_state.shape[-2] == state_len
     if not dim_last and not len_first:
         raise RuntimeError(f"unexpected conv_state shape {tuple(conv_state.shape)} for dim={dim}, state_len={state_len}")
-
-    # Graph-safe: padding slots use NULL_BLOCK_ID (0). Clamp any -1 to 0 so we
-    # never branch on device data (no host sync during ACL graph capture).
-    idx = conv_state_indices.reshape(-1)[:num_seqs].long().clamp_min(0)
 
     use_sd_fast = False
     if _MAMBA_FAST:
@@ -88,21 +88,44 @@ def causal_conv1d_update_vectorized(
         elif len_first and conv_state.is_contiguous():
             sd_state = conv_state
 
-        global _CONV_CALL_SLOT
-        _CONV_CALL_SLOT = (_CONV_CALL_SLOT + 1) % _CONV_LAYER_PERIOD
-        use_sd_fast = (
-            sd_state is not None
-            and _CONV_CALL_SLOT >= _LEGACY_CONV_LAYERS
-        )
+        use_sd_fast = sd_state is not None
 
     if use_sd_fast:
+        if (
+            x.dim() == 2
+            and x.stride(1) == 1
+            and x.dtype == torch.float32
+            and sd_state.dtype == torch.float32
+            and weight.dtype == torch.float32
+            and bias is not None
+            and bias.is_contiguous()
+            and bias.dtype == torch.float32
+            and activation in ("silu", "swish")
+            and weight.is_contiguous()
+            and conv_state_indices.dtype in (torch.int32, torch.int64)
+            and (
+                conv_state_indices.dim() == 1
+                or (
+                    conv_state_indices.dim() == 2
+                    and (conv_state_indices.shape[0] == 1 or conv_state_indices.shape[1] == 1)
+                )
+            )
+        ):
+            op = _get_fused_conv_op()
+            if op is not None:
+                # The kernel reads state_indices and updates the SD cache
+                # directly; the wrapper caches the [K, C] weight layout.
+                return op(x, weight, bias, sd_state, conv_state_indices, pad_slot_id)
+        # Graph-safe: padding slots use NULL_BLOCK_ID (0). Clamp any -1 to 0 so
+        # we never branch on device data (no host sync during ACL graph capture).
+        idx = conv_state_indices.reshape(-1)[:num_seqs].long().clamp_min(0)
         states = sd_state.index_select(0, idx)  # [n, state_len, dim]
         states_f = states.to(torch.float32) if states.dtype != torch.float32 else states
-        weight_f = weight  # [dim, width]
-        out = states_f[:, 0] * weight_f[:, 0]
+        weight = weight.contiguous()
+        out = states_f[:, 0] * weight[:, 0]
         for k in range(1, state_len):
-            out = out + states_f[:, k] * weight_f[:, k]
-        out = out + x.float() * weight_f[:, state_len]
+            out = out + states_f[:, k] * weight[:, k]
+        out = out + x.float() * weight[:, state_len]
         if bias is not None:
             out = out + bias.float()
         if activation in ("silu", "swish"):
@@ -113,6 +136,11 @@ def causal_conv1d_update_vectorized(
         )
         sd_state.index_copy_(0, idx, new_state.to(sd_state.dtype))
         return out
+
+    # Graph-safe: padding slots use NULL_BLOCK_ID (0). Clamp any -1 to 0 so we
+    # never branch on device data (no host sync during ACL graph capture).
+    idx = conv_state_indices.reshape(-1)[:num_seqs].long().clamp_min(0)
+    weight = weight.contiguous()
 
     if dim_last:
         states = conv_state.index_select(0, idx)  # [n, dim, state_len]
