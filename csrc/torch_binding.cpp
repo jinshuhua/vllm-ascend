@@ -2669,6 +2669,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
         "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
     ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
 #endif
 
     ops.def(
@@ -2735,6 +2739,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
         "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
     ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
 #endif
 
     // vLLM-Ascend custom ops

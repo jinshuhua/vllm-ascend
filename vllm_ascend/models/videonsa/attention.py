@@ -61,6 +61,55 @@ def _causal_window_mask(seq_len: int, window: int, device, dtype) -> torch.Tenso
     return mask.masked_fill(~keep, float("-inf"))
 
 
+def _per_group_pad_q(q: torch.Tensor, num_kv_heads: int, group: int) -> torch.Tensor:
+    """Pad each KV group from ``group`` to 16 query slots.
+
+    The official 64-head kernel uses 16 query heads per KV head.  Putting the
+    two copies of each original head inside the *same* KV group keeps standard
+    GQA semantics: head ``h`` always uses KV head ``h // group``.  The two
+    unused slots per group are zero.
+    """
+    batch, _, seq_len, head_dim = q.shape
+    pad_group = _GQA_RATIO
+    zero_heads = pad_group - 2 * group
+    if zero_heads < 0:
+        raise ValueError(f"per-group NSA padding needs {pad_group} >= 2*{group}")
+    parts = []
+    for g in range(num_kv_heads):
+        qg = q[:, g * group : (g + 1) * group]
+        zero = torch.zeros(
+            batch, zero_heads, seq_len, head_dim, device=q.device, dtype=q.dtype
+        )
+        parts.extend((qg, qg, zero))
+    return torch.cat(parts, dim=1)
+
+
+def _per_group_pad_gate(gate: torch.Tensor, num_kv_heads: int, group: int) -> torch.Tensor:
+    """Pad a ``[B, T, H]`` gate tensor with the same per-group layout as q."""
+    batch, seq_len, _ = gate.shape
+    pad_group = _GQA_RATIO
+    zero_heads = pad_group - 2 * group
+    parts = []
+    for g in range(num_kv_heads):
+        gg = gate[:, :, g * group : (g + 1) * group]
+        zero = torch.zeros(
+            batch, seq_len, zero_heads, device=gate.device, dtype=gate.dtype
+        )
+        parts.extend((gg, gg, zero))
+    return torch.cat(parts, dim=-1)
+
+
+def _per_group_unpad_out(
+    out: torch.Tensor, num_heads: int, num_kv_heads: int, group: int
+) -> torch.Tensor:
+    """Average the two copies of every original head in a padded NSA output."""
+    batch, seq_len, _, head_dim = out.shape
+    grouped = out.view(batch, seq_len, num_kv_heads, _GQA_RATIO, head_dim)
+    first = grouped[:, :, :, :group, :]
+    second = grouped[:, :, :, group : 2 * group, :]
+    return ((first + second) * 0.5).reshape(batch, seq_len, num_heads, head_dim)
+
+
 def mixed_nsa_attention(
     query_states: torch.Tensor,
     key_states: torch.Tensor,
@@ -96,30 +145,69 @@ def mixed_nsa_attention(
 
     vision_mask_q = is_vision_tokens[:, None, :, None]
     text_mask_q = ~vision_mask_q
-    vision_only_q = torch.where(vision_mask_q, query_states, torch.zeros_like(query_states))
-    vision_only_k = torch.where(vision_mask_q, key_states, torch.zeros_like(key_states))
-    vision_only_v = torch.where(vision_mask_q, value_states, torch.zeros_like(value_states))
+    nsa_fix = os.environ.get("VIDEONSA_NSA_GATE_FIX") == "1"
+    if nsa_fix:
+        # Full NSA accuracy fix (same switch as InfiniLM):
+        #   1. full-token NSA: keep all prompt q/k/v instead of zeroing text
+        #      keys/values (zeroed K/V still gets softmax weight 1 and dilutes
+        #      the dense-trained context);
+        #   2. fixed selection gate: vision rows (g_cmp, g_slc, g_swa) =
+        #      (0, 1, 0); text rows have zero gates because they are routed to
+        #      dense below;
+        #   3. per-KV-group head padding (done below);
+        #   4. routing fix: vision rows use NSA only, text rows use dense only.
+        vision_only_q = query_states
+        vision_only_k = key_states
+        vision_only_v = value_states
+        vision_f = is_vision_tokens[:, :, None].to(query_states.dtype)
+        vision_f = vision_f.expand(batch, seq_len, num_heads)
+        zeros_g = torch.zeros_like(vision_f)
+        g_cmp = zeros_g
+        g_slc = vision_f.contiguous()
+        g_swa = zeros_g
 
-    # vLLM's ReplicatedLinear/ColumnParallelLinear return (output, bias);
-    # reference nn.Linear returns a Tensor. Keep this helper usable with both.
-    gate_hidden = g_proj_1(hidden_states)
-    if isinstance(gate_hidden, tuple):
-        gate_hidden = gate_hidden[0]
-    gate_hidden = F.gelu(gate_hidden)
-    gate_logits = g_proj_2(gate_hidden)
-    if isinstance(gate_logits, tuple):
-        gate_logits = gate_logits[0]
-    gates = gate_logits.view(batch, seq_len, num_heads, 3) / gate_temperature
-    gate_mask = is_vision_tokens[:, :, None, None]
-    gates = torch.where(gate_mask, gates, torch.zeros_like(gates))
-    g_cmp, g_slc, g_swa = gates.sigmoid().unbind(-1)
+    else:
+        vision_only_q = torch.where(vision_mask_q, query_states, torch.zeros_like(query_states))
+        vision_only_k = torch.where(vision_mask_q, key_states, torch.zeros_like(key_states))
+        vision_only_v = torch.where(vision_mask_q, value_states, torch.zeros_like(value_states))
+        # vLLM's ReplicatedLinear/ColumnParallelLinear return (output, bias);
+        # reference nn.Linear returns a Tensor. Keep this helper usable with both.
+        gate_hidden = g_proj_1(hidden_states)
+        if isinstance(gate_hidden, tuple):
+            gate_hidden = gate_hidden[0]
+        gate_hidden = F.gelu(gate_hidden)
+        gate_logits = g_proj_2(gate_hidden)
+        if isinstance(gate_logits, tuple):
+            gate_logits = gate_logits[0]
+        gates = gate_logits.view(batch, seq_len, num_heads, 3) / gate_temperature
+        gate_mask = is_vision_tokens[:, :, None, None]
+        gates = torch.where(gate_mask, gates, torch.zeros_like(gates))
+        g_cmp, g_slc, g_swa = gates.sigmoid().unbind(-1)
 
+    group = num_heads // num_kv_heads
     # The official repo pads 28 query heads globally to 64
     # (cat([q, q, zeros(8)])).  That layout mixes KV groups under standard GQA
-    # and differs from the per-KV-group reference.  Default to the per-group
-    # path (same as InfiniLM ACLNN and reference_nsa.py); keep the literal
-    # official global pad behind an env flag for comparison.
-    if os.environ.get("VLLM_ASCEND_VIDEONSA_OFFICIAL_PAD", "1") == "1":
+    # and differs from the per-KV-group reference.  The accuracy fix uses the
+    # per-KV-group layout explicitly; otherwise keep the literal official
+    # global pad as the default (and the legacy 28-head path behind the flag).
+    if nsa_fix:
+        q_padded = _per_group_pad_q(vision_only_q, num_kv_heads, group)
+        g_cmp_p = _per_group_pad_gate(g_cmp, num_kv_heads, group)
+        g_slc_p = _per_group_pad_gate(g_slc, num_kv_heads, group)
+        g_swa_p = _per_group_pad_gate(g_swa, num_kv_heads, group)
+        nsa_out, _ = nsa_forward(
+            q_padded.transpose(1, 2),
+            vision_only_k.transpose(1, 2),
+            vision_only_v.transpose(1, 2),
+            g_cmp_p,
+            g_slc_p,
+            g_swa_p,
+            block_counts,
+            block_size=block_size,
+            window_size=window_size,
+        )
+        nsa_out = _per_group_unpad_out(nsa_out, num_heads, num_kv_heads, group).transpose(1, 2)
+    elif os.environ.get("VLLM_ASCEND_VIDEONSA_OFFICIAL_PAD", "1") == "1":
         target_heads = num_kv_heads * _GQA_RATIO
         duplicated_heads = 2 * num_heads
         if target_heads < duplicated_heads:
@@ -165,9 +253,15 @@ def mixed_nsa_attention(
         return nsa_out
 
     if dense_text is not None and attention_mask is None and sliding_window is None:
-        # Reuse vLLM's already-computed dense attention for text rows. For
-        # vision rows text_only_q is exactly zero, so the same dense term is a
-        # uniform causal mean of V; compute it from prefix sums instead of
+        # Reuse vLLM's already-computed dense attention for text rows.  In
+        # accuracy-fix mode text rows are dense-only and vision rows are
+        # NSA-only (routing fix), so the official uniform residual is skipped.
+        if nsa_fix:
+            return torch.where(
+                vision_mask_q, nsa_out, dense_text.to(nsa_out.dtype)
+            ).transpose(1, 2)
+        # For vision rows text_only_q is exactly zero, so the same dense term
+        # is a uniform causal mean of V; compute it from prefix sums instead of
         # running a second full prefill attention.
         group = num_heads // num_kv_heads
         vf = value_states.float()
@@ -197,6 +291,8 @@ def mixed_nsa_attention(
         text_out = F.scaled_dot_product_attention(q_f, k_f, v_f, is_causal=True, dropout_p=0.0)
     text_out = text_out.to(text_dtype)
 
+    if nsa_fix:
+        return torch.where(vision_mask_q, nsa_out, text_out).transpose(1, 2)
     return (nsa_out + text_out).transpose(1, 2)
 
 
