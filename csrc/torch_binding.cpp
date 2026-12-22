@@ -31,6 +31,9 @@
 #include "ops.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+#include "mamba_scan_ext/mamba_scan_ext.h"
+#endif
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
@@ -2660,6 +2663,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+    ops.def(
+        "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
+        "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
+    ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
+#endif
+
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
@@ -2718,6 +2733,17 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+    ops.def(
+        "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
+        "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
+    ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
+#endif
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm
