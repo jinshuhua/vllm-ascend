@@ -31,6 +31,11 @@
 #include "ops.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
+#include "aclnn/acl_meta.h"
+#include "aclnnop/aclnn_nsa_selected_attention.h"
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+#include "mamba_scan_ext/mamba_scan_ext.h"
+#endif
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
@@ -2648,6 +2653,204 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
 
 #endif
 
+#ifndef ASCEND_PLATFORM_310P
+namespace {
+
+// CANN 9.2.1's aclnnNsaSelectedAttention may still reference the ACL tensor
+// descriptors after the second-stage launch returns.  torch_npu's generic
+// op-plugin releases them at the end of every call, which leaves a dangling
+// descriptor that can hang the next call.  Keep the descriptors cached per
+// thread and update only their device address between calls.
+struct NsaAclTensorEntry {
+  std::vector<int64_t> shape;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> storage_shape;
+  aclDataType dtype = ACL_DT_UNDEFINED;
+  aclTensor* tensor = nullptr;
+
+  bool matches(const at::Tensor& t) const {
+    if (tensor == nullptr || dtype != ConvertType(t.scalar_type()) ||
+        shape.size() != static_cast<size_t>(t.dim()) ||
+        strides.size() != static_cast<size_t>(t.dim())) {
+      return false;
+    }
+    for (int64_t i = 0; i < t.dim(); ++i) {
+      if (shape[i] != t.size(i) || strides[i] != t.stride(i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  aclTensor* get(const at::Tensor& t) {
+    if (matches(t)) {
+      const auto status = aclSetRawTensorAddr(tensor, t.data_ptr());
+      TORCH_CHECK(status == ACL_SUCCESS,
+                  "aclSetRawTensorAddr failed for NsaSelectedAttention, status=", status);
+      return tensor;
+    }
+    shape.assign(t.sizes().begin(), t.sizes().end());
+    strides.assign(t.strides().begin(), t.strides().end());
+    dtype = ConvertType(t.scalar_type());
+    int64_t storage_elems = 1;
+    for (int64_t i = 0; i < t.dim(); ++i) {
+      if (shape[i] == 0) {
+        storage_elems = 0;
+        break;
+      }
+      if (strides[i] > 0 && shape[i] > 1) {
+        storage_elems += (shape[i] - 1) * strides[i];
+      }
+    }
+    // Keep storage_shape in the cache entry: ACLNN may retain the pointer
+    // supplied to aclCreateTensor until the descriptor is destroyed.
+    storage_shape.assign(1, storage_elems);
+    // Deliberately keep an older descriptor alive when the metadata changes;
+    // it may still be referenced by an in-flight exclusive executor.
+    tensor = aclCreateTensor(shape.data(), static_cast<uint64_t>(shape.size()), dtype,
+                             strides.data(), /*storageOffset=*/0, ACL_FORMAT_ND,
+                             storage_shape.data(), static_cast<int64_t>(storage_shape.size()),
+                             t.data_ptr());
+    TORCH_CHECK(tensor != nullptr, "aclCreateTensor failed for NsaSelectedAttention");
+    return tensor;
+  }
+};
+
+struct NsaAclTensorCache {
+  NsaAclTensorEntry q;
+  NsaAclTensorEntry k;
+  NsaAclTensorEntry v;
+  NsaAclTensorEntry topk;
+  NsaAclTensorEntry mask;
+  NsaAclTensorEntry smax;
+  NsaAclTensorEntry ssum;
+  NsaAclTensorEntry out;
+};
+
+NsaAclTensorCache* get_nsa_acl_tensor_cache() {
+  // Heap-allocated thread-local cache: never destroy descriptors during
+  // process shutdown, matching the other cached Ascend descriptors.
+  static thread_local NsaAclTensorCache* cache = new NsaAclTensorCache();
+  return cache;
+}
+
+struct NsaAclWorkspace {
+  // Keep old workspaces alive: an aclnn executor may still reference the
+  // workspace after its launch returns.
+  std::vector<at::Tensor> tensors;
+};
+
+at::Tensor& get_nsa_acl_workspace(const at::Tensor& like, uint64_t bytes) {
+  static thread_local NsaAclWorkspace* workspace = new NsaAclWorkspace();
+  if (workspace->tensors.empty() || workspace->tensors.back().device() != like.device() ||
+      static_cast<uint64_t>(workspace->tensors.back().numel()) < bytes) {
+    workspace->tensors.push_back(
+        at::empty({static_cast<int64_t>(bytes)}, like.options().dtype(at::kByte)));
+  }
+  return workspace->tensors.back();
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_nsa_select_attention_acl(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    const at::Tensor& topk_indices, double scale_value, int64_t head_num,
+    int64_t select_block_size, int64_t select_block_count,
+    const c10::optional<at::Tensor>& atten_mask,
+    c10::optional<at::IntArrayRef> actual_seq_qlen,
+    c10::optional<at::IntArrayRef> actual_seq_kvlen) {
+  TORCH_CHECK(query.device().type() == c10::DeviceType::PrivateUse1,
+              "npu_nsa_select_attention_acl requires NPU tensors");
+  TORCH_CHECK(query.dim() == 3 && key.dim() == 3 && value.dim() == 3 &&
+                  topk_indices.dim() == 3,
+              "npu_nsa_select_attention_acl expects 3-D query/key/value/topk");
+  TORCH_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous() &&
+                  topk_indices.is_contiguous(),
+              "npu_nsa_select_attention_acl requires contiguous inputs");
+  TORCH_CHECK(query.scalar_type() == key.scalar_type() &&
+                  query.scalar_type() == value.scalar_type(),
+              "npu_nsa_select_attention_acl requires matching input dtypes");
+  TORCH_CHECK(topk_indices.scalar_type() == at::kInt,
+              "npu_nsa_select_attention_acl requires int32 topk_indices");
+  TORCH_CHECK(key.size(1) == value.size(1), "key/value head count mismatch");
+  TORCH_CHECK(query.size(2) == key.size(2), "query/key head dim mismatch");
+  TORCH_CHECK(topk_indices.size(0) == query.size(0) &&
+                  topk_indices.size(1) == key.size(1) &&
+                  topk_indices.size(2) >= select_block_count,
+              "topk_indices shape mismatch");
+  TORCH_CHECK(atten_mask.has_value() && atten_mask->defined(),
+              "npu_nsa_select_attention_acl requires atten_mask");
+
+  const int64_t total_q = query.size(0);
+  const int64_t dv = value.size(2);
+  auto out = at::empty({total_q, head_num, dv}, query.options());
+  auto smax = at::empty({total_q, head_num, 8}, query.options().dtype(at::kFloat));
+  auto ssum = at::empty({total_q, head_num, 8}, query.options().dtype(at::kFloat));
+
+  std::vector<int64_t> qlen;
+  if (actual_seq_qlen.has_value()) {
+    qlen.assign(actual_seq_qlen->begin(), actual_seq_qlen->end());
+  } else {
+    qlen.push_back(total_q);
+  }
+  std::vector<int64_t> kvlen;
+  if (actual_seq_kvlen.has_value()) {
+    kvlen.assign(actual_seq_kvlen->begin(), actual_seq_kvlen->end());
+  } else {
+    kvlen.push_back(key.size(0));
+  }
+  TORCH_CHECK(!qlen.empty() && qlen.size() == kvlen.size(),
+              "actual_seq_qlen and actual_seq_kvlen must have the same non-zero length");
+
+  aclIntArray* actual_q = aclCreateIntArray(qlen.data(), qlen.size());
+  aclIntArray* actual_kv = aclCreateIntArray(kvlen.data(), kvlen.size());
+  if (actual_q == nullptr || actual_kv == nullptr) {
+    if (actual_q != nullptr) aclDestroyIntArray(actual_q);
+    if (actual_kv != nullptr) aclDestroyIntArray(actual_kv);
+    TORCH_CHECK(false, "failed to create ACL length arrays for NsaSelectedAttention");
+  }
+
+  auto* cache = get_nsa_acl_tensor_cache();
+  if (!(cache->q.matches(query) && cache->k.matches(key) &&
+        cache->v.matches(value) && cache->topk.matches(topk_indices))) {
+    cache = new NsaAclTensorCache();
+  }
+  auto* q_t = cache->q.get(query);
+  auto* k_t = cache->k.get(key);
+  auto* v_t = cache->v.get(value);
+  auto* topk_t = cache->topk.get(topk_indices);
+  auto* mask_t = cache->mask.get(*atten_mask);
+  auto* smax_t = cache->smax.get(smax);
+  auto* ssum_t = cache->ssum.get(ssum);
+  auto* out_t = cache->out.get(out);
+
+  char layout[4] = {'T', 'N', 'D', 0};
+  uint64_t workspace_size = 0;
+  aclOpExecutor* executor = nullptr;
+  auto status = aclnnNsaSelectedAttentionGetWorkspaceSize(
+      q_t, k_t, v_t, topk_t, mask_t, actual_q, actual_kv, scale_value, head_num,
+      layout, /*sparseMode=*/2, select_block_size, select_block_count, smax_t,
+      ssum_t, out_t, &workspace_size, &executor);
+  if (status != ACL_SUCCESS) {
+    aclDestroyIntArray(actual_q);
+    aclDestroyIntArray(actual_kv);
+    TORCH_CHECK(false, "aclnnNsaSelectedAttentionGetWorkspaceSize failed, status=", status,
+                ", detail=", aclGetRecentErrMsg());
+  }
+
+  auto& workspace = get_nsa_acl_workspace(query, workspace_size);
+  void* workspace_ptr = workspace_size > 0 ? workspace.data_ptr() : nullptr;
+  const auto stream = c10_npu::getCurrentNPUStream().stream();
+  status = aclnnNsaSelectedAttention(workspace_ptr, workspace_size, executor, stream);
+  // Keep the length arrays alive through the second-stage launch.
+  aclDestroyIntArray(actual_q);
+  aclDestroyIntArray(actual_kv);
+  TORCH_CHECK(status == ACL_SUCCESS, "aclnnNsaSelectedAttention failed, status=", status,
+              ", detail=", aclGetRecentErrMsg());
+  return {out, smax, ssum};
+}
+#endif
+
 } // namespace vllm_ascend
 
 #ifdef ASCEND_PLATFORM_310P
@@ -2660,6 +2863,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+    ops.def(
+        "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
+        "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
+    ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
+#endif
+
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
@@ -2718,6 +2933,17 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+#ifdef VLLM_ASCEND_ENABLE_MAMBA_SCAN
+    ops.def(
+        "mamba_scan_prefill(Tensor(a!) out, Tensor sp, Tensor x, Tensor bvec, "
+        "Tensor cvec, Tensor a_t, Tensor d, Tensor gate, Tensor(b!) state) -> ()");
+    ops.impl("mamba_scan_prefill", torch::kPrivateUse1, &vllm_ascend::mamba_scan_prefill);
+    ops.def(
+        "causal_conv1d_fused(Tensor x, Tensor weight, Tensor bias, "
+        "Tensor(a!) state, Tensor state_indices, int pad_slot_id) -> Tensor");
+    ops.impl("causal_conv1d_fused", torch::kPrivateUse1, &vllm_ascend::causal_conv1d_fused);
+#endif
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm
@@ -3017,6 +3243,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_sparse_flash_mla", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_flash_mla);
+
+    ops.def(
+        "npu_nsa_select_attention(Tensor query, Tensor key, Tensor value, "
+        "Tensor topk_indices, float scale_value, int head_num, "
+        "int select_block_size, int select_block_count, *, "
+        "Tensor? atten_mask=None, int[]? actual_seq_qlen=None, "
+        "int[]? actual_seq_kvlen=None) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_nsa_select_attention", torch::kPrivateUse1,
+             &vllm_ascend::npu_nsa_select_attention_acl);
 
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"
